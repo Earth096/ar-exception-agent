@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ar-exception-agent"
+version = "0.2.0"
+description = "Order-to-cash exception triage: remittance matching with Decimal money, currency checks and human review for uncertain cases. Stdlib only."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[project.scripts]
+ar-exception = "ar_agent:main"
+ar-exception-eval = "evaluate:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["ar_agent", "evaluate"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
