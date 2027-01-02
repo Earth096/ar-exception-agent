@@ -142,7 +142,7 @@ def test_eval_set_no_false_auto_close():
     assert report['accuracy'] == 1.0
 
 
-# --- P0 regressions from the 28 Dec 2026 audit ---------------------------
+# --- Regressions --------------------------------------------------------
 
 def test_currency_mismatch_never_auto_closes():
     for email in ['INV-1001 $1,200.00 paid in full',

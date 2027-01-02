@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ar-exception-agent"
-version = "0.2.0"
+version = "0.3.0"
 description = "Order-to-cash exception triage: remittance matching with Decimal money, currency checks and human review for uncertain cases. Stdlib only."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,7 +16,7 @@ ar-exception-eval = "evaluate:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["ar_agent", "evaluate"]
+py-modules = ["ar_agent", "evaluate", "extraction"]
 
 [tool.ruff]
 line-length = 100

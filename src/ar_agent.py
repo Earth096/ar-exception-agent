@@ -1,10 +1,10 @@
 """Order-to-cash exception triage: match remittances to invoices, flag exceptions.
 
 The split that matters: money maths is deterministic code, never model-guessed.
-Extraction here is regex, not a model or an agent: there is no model, tool
-loop or schema-validated extractor in this repo. Regex keeps every decision
-offline and testable, and a production extractor would have to feed the same
-core through validation before any amount reached the matching logic. Every
+Extraction here is regex, not a model. A model extractor can feed the same
+core through extraction.py, which schema-validates and evidence-grounds its
+output before any amount reaches the matching logic. Regex keeps the default
+path offline and testable. Every
 result carries a confidence, a reason and an audit trail. Anything uncertain
 goes to a human queue instead of being auto-closed.
 
@@ -151,13 +151,21 @@ def _norm_id(raw: str) -> str:
     return raw.upper().replace(" ", "-")
 
 
+def normalize_invoice_id(raw: str) -> str:
+    return _norm_id(raw.strip())
+
+
+def dispute_mentioned(text: str) -> bool:
+    return bool(_DISPUTE_PATTERN.search(text))
+
+
 def parse_remittance(text: str) -> tuple[list[str], list[Decimal]]:
     """Return (invoice_ids, amounts) in order of appearance."""
     ids = [_norm_id(i) for i in _INVOICE_RE.findall(text)]
-    return ids, [amount for amount, _currency in _amounts_in(text)]
+    return ids, [amount for amount, _currency in amounts_in(text)]
 
 
-def _amounts_in(text: str) -> list[tuple[Decimal, str]]:
+def amounts_in(text: str) -> list[tuple[Decimal, str]]:
     """Amounts with their currency, in order of appearance."""
     out: list[tuple[Decimal, str]] = []
     for m in _AMOUNT_RE.finditer(text):
@@ -230,6 +238,154 @@ def _audit_entry(segment: str) -> list[str]:
     return [f"segment_sha256:{digest}", f"segment_chars:{len(segment.strip())}"]
 
 
+def classify_payment(
+    inv: Invoice | None,
+    invoice_id: str,
+    paid: Decimal | None,
+    paid_currency: str = "",
+    *,
+    disputed: bool = False,
+    deduction: str = "",
+    audit: list[str] | None = None,
+    paid_on: date | None = None,
+    policy: Policy | None = None,
+    seen: set[str] | None = None,
+    confidence_cap: float = 1.0,
+) -> Result:
+    """Classify one extracted payment against one invoice.
+
+    This is the single decision path. Regex extraction (triage below) and
+    validated model extraction (extraction.py) both end up here, so the
+    money rules cannot drift between them. `confidence_cap` lets an
+    extractor's own uncertainty hold a result below the auto-apply floor
+    without changing its status: a matched payment the extractor was unsure
+    about is still matched, it just waits for a human.
+    """
+    policy = policy or Policy()
+    inv_id = invoice_id
+    audit = list(audit or [])
+    reason_code = deduction
+
+    def result(*args: object, **kwargs: object) -> Result:
+        kwargs.setdefault("auto_apply_min_confidence", policy.auto_apply_min_confidence)
+        r = Result(*args, **kwargs)  # type: ignore[arg-type]
+        r.confidence = min(r.confidence, confidence_cap)
+        return r
+
+    if inv is None:
+        return result(
+            inv_id, "human_review", 0.2,
+            "Invoice not on ledger",
+            "Finance ops: identify correct invoice, hold cash unallocated",
+            paid=str(paid) if paid is not None else "", currency=paid_currency,
+            audit=audit + ([f"paid {paid} {paid_currency}"] if paid is not None else []))
+
+    due = inv.outstanding
+
+    if disputed:
+        return result(
+            inv_id, "disputed", 0.9,
+            f"Customer disputes charge ({reason_code or 'reason unstated'})",
+            "Route to account owner with evidence pack, pause chasing",
+            draft=(f"Hi {inv.customer}, sorry about this. I've logged the dispute on "
+                   f"{inv.id} and paused chasing while we check."),
+            paid=str(paid) if paid is not None else "", currency=paid_currency,
+            deduction_reason=reason_code, audit=audit)
+
+    if paid is None:
+        return result(inv_id, "human_review", 0.4,
+                      "No amount in remittance segment",
+                      "Ask customer for remittance detail",
+                      deduction_reason=reason_code, audit=audit)
+
+    if paid_currency != inv.currency:
+        # Never auto-close across currencies, and never convert at a
+        # guessed rate. A human confirms what actually landed.
+        return result(
+            inv_id, "human_review", 0.85,
+            f"Currency mismatch: paid {paid} {paid_currency} against "
+            f"{inv.currency} invoice",
+            "Hold cash unallocated, confirm received amount and rate with bank",
+            paid=str(paid), currency=paid_currency, deduction_reason=reason_code,
+            audit=audit + [f"paid {paid} {paid_currency} invoice_currency {inv.currency}"])
+
+    if paid < 0:
+        return result(inv_id, "human_review", 0.6,
+                      "Negative line (credit) against invoice",
+                      "Match against credit note before applying",
+                      paid=str(paid), currency=paid_currency, audit=audit)
+
+    # Duplicate check reads only fingerprints of payments already
+    # applied, so it is safe before classification and still fires
+    # after the first payment closed the balance. Recording happens
+    # below, only for payments that actually auto-apply.
+    fingerprint = hashlib.sha256(
+        f"{inv_id}|{paid}|{paid_currency}|{paid_on}".encode()).hexdigest()[:16]
+    if seen is not None and fingerprint in seen:
+        return result(
+            inv_id, "duplicate", 0.95,
+            "Same invoice, amount and date already applied",
+            "Do not apply again. Confirm with customer, refund if cash received twice",
+            paid=str(paid), currency=paid_currency,
+            audit=audit + [f"fingerprint {fingerprint}"])
+
+    discount = _discount_due(inv, paid_on)
+    expected = due - discount
+    diff = paid - expected
+    tolerance = min(policy.tolerance_abs, max(Decimal("0.01"), due * policy.tolerance_pct))
+    audit.append(f"due {due} discount {discount} paid {paid} {paid_currency} diff {diff}")
+
+    if diff == 0:
+        why = ("Exact amount match" if not discount else
+               f"Paid net of {inv.discount_pct}% early payment discount")
+        candidate = result(inv_id, "matched", 0.98, why,
+                           "Apply cash, close invoice",
+                           paid=str(paid), currency=paid_currency,
+                           balance_after="0.00", audit=audit)
+    elif -tolerance <= diff < 0:
+        candidate = result(inv_id, "matched", 0.93,
+                           f"Short by {-diff}, inside write-off tolerance",
+                           "Apply cash, write off difference, close invoice",
+                           paid=str(paid), currency=paid_currency,
+                           balance_after="0.00", audit=audit)
+    elif diff < 0:
+        short = -diff
+        # A shortfall that exactly equals an unearned discount is the
+        # classic "took the discount late" case. Name it, it chases better.
+        unearned = money(inv.amount * inv.discount_pct / 100) if inv.discount_pct else None
+        if unearned and short == unearned and not discount:
+            reason_code = "early_payment_discount"
+            why = f"Short by {short}: discount taken outside terms"
+        else:
+            why = f"Short by {short}" + (
+                f" ({reason_code})" if reason_code else ", no reason given")
+        candidate = result(
+            inv_id, "short_paid", 0.92 if reason_code else 0.85, why,
+            "Keep balance open, draft chase" if reason_code else
+            "Keep balance open, ask for deduction reason before chasing",
+            draft=(f"Hi {inv.customer}, thanks for payment towards {inv.id}. "
+                   f"We received {paid} against {expected}, leaving {short} outstanding. "
+                   + ("Could you confirm the deduction reason?" if not reason_code else
+                      "Could you share the detail behind the deduction "
+                      "so we can close this out?")),
+            paid=str(paid), currency=paid_currency, balance_after=str(short),
+            deduction_reason=reason_code, audit=audit)
+    else:
+        candidate = result(inv_id, "overpaid", 0.9,
+                           f"Over by {diff}",
+                           "Hold excess as unallocated credit, human review before refund",
+                           paid=str(paid), currency=paid_currency,
+                           balance_after=str(-diff), audit=audit)
+
+    # Fingerprint only payments that will actually be applied. Checking
+    # or recording earlier would let a disputed, short or mismatched
+    # remittance block the clean payment that follows it.
+    if candidate.auto_apply and seen is not None:
+        candidate.audit.append(f"fingerprint {fingerprint}")
+        seen.add(fingerprint)
+    return candidate
+
+
 def triage(
     invoices: Iterable[Invoice],
     email: str,
@@ -249,144 +405,22 @@ def triage(
     policy = policy or Policy()
     by_id = {i.id.upper(): i for i in invoices}
     segs = _segments(email)
-    results: list[Result] = []
-
-    def result(*args: object, **kwargs: object) -> Result:
-        kwargs.setdefault("auto_apply_min_confidence", policy.auto_apply_min_confidence)
-        return Result(*args, **kwargs)  # type: ignore[arg-type]
-
     if not segs:
-        return [result("", "human_review", 0.1, "No invoice reference found",
-                       "Finance ops triage: ask customer which invoices this covers")]
-
+        return [Result("", "human_review", 0.1, "No invoice reference found",
+                       "Finance ops triage: ask customer which invoices this covers",
+                       auto_apply_min_confidence=policy.auto_apply_min_confidence)]
+    results: list[Result] = []
     for inv_id, segment, preamble in segs:
-        audit = _audit_entry(segment)
         keyword_text = f"{preamble} {segment}"
-        inv = by_id.get(inv_id)
-        amounts = _amounts_in(segment)
+        amounts = amounts_in(segment)
         # A segment can mention the invoice total and the amount paid. The
         # paid amount is conventionally last ("£1,200 invoiced, £1,000 paid").
         paid, paid_currency = amounts[-1] if amounts else (None, "")
-
-        if inv is None:
-            results.append(result(
-                inv_id, "human_review", 0.2,
-                "Invoice not on ledger",
-                "Finance ops: identify correct invoice, hold cash unallocated",
-                paid=str(paid) if paid is not None else "", currency=paid_currency,
-                audit=audit + ([f"paid {paid} {paid_currency}"] if paid is not None else [])))
-            continue
-
-        reason_code = deduction_reason(keyword_text)
-        due = inv.outstanding
-
-        if _DISPUTE_PATTERN.search(keyword_text):
-            results.append(result(
-                inv_id, "disputed", 0.9,
-                f"Customer disputes charge ({reason_code or 'reason unstated'})",
-                "Route to account owner with evidence pack, pause chasing",
-                draft=(f"Hi {inv.customer}, sorry about this. I've logged the dispute on "
-                       f"{inv.id} and paused chasing while we check."),
-                paid=str(paid) if paid is not None else "", currency=paid_currency,
-                deduction_reason=reason_code, audit=audit))
-            continue
-
-        if paid is None:
-            results.append(result(inv_id, "human_review", 0.4,
-                                  "No amount in remittance segment",
-                                  "Ask customer for remittance detail",
-                                  deduction_reason=reason_code, audit=audit))
-            continue
-
-        if paid_currency != inv.currency:
-            # Never auto-close across currencies, and never convert at a
-            # guessed rate. A human confirms what actually landed.
-            results.append(result(
-                inv_id, "human_review", 0.85,
-                f"Currency mismatch: paid {paid} {paid_currency} against "
-                f"{inv.currency} invoice",
-                "Hold cash unallocated, confirm received amount and rate with bank",
-                paid=str(paid), currency=paid_currency, deduction_reason=reason_code,
-                audit=audit + [f"paid {paid} {paid_currency} invoice_currency {inv.currency}"]))
-            continue
-
-        if paid < 0:
-            results.append(result(inv_id, "human_review", 0.6,
-                                  "Negative line (credit) against invoice",
-                                  "Match against credit note before applying",
-                                  paid=str(paid), currency=paid_currency, audit=audit))
-            continue
-
-        # Duplicate check reads only fingerprints of payments already
-        # applied, so it is safe before classification and still fires
-        # after the first payment closed the balance. Recording happens
-        # below, only for payments that actually auto-apply.
-        fingerprint = hashlib.sha256(
-            f"{inv_id}|{paid}|{paid_currency}|{paid_on}".encode()).hexdigest()[:16]
-        if seen is not None and fingerprint in seen:
-            results.append(result(
-                inv_id, "duplicate", 0.95,
-                "Same invoice, amount and date already applied",
-                "Do not apply again. Confirm with customer, refund if cash received twice",
-                paid=str(paid), currency=paid_currency,
-                audit=audit + [f"fingerprint {fingerprint}"]))
-            continue
-
-        discount = _discount_due(inv, paid_on)
-        expected = due - discount
-        diff = paid - expected
-        tolerance = min(policy.tolerance_abs, max(Decimal("0.01"), due * policy.tolerance_pct))
-        audit.append(f"due {due} discount {discount} paid {paid} {paid_currency} diff {diff}")
-
-        if diff == 0:
-            why = ("Exact amount match" if not discount else
-                   f"Paid net of {inv.discount_pct}% early payment discount")
-            candidate = result(inv_id, "matched", 0.98, why,
-                               "Apply cash, close invoice",
-                               paid=str(paid), currency=paid_currency,
-                               balance_after="0.00", audit=audit)
-        elif -tolerance <= diff < 0:
-            candidate = result(inv_id, "matched", 0.93,
-                               f"Short by {-diff}, inside write-off tolerance",
-                               "Apply cash, write off difference, close invoice",
-                               paid=str(paid), currency=paid_currency,
-                               balance_after="0.00", audit=audit)
-        elif diff < 0:
-            short = -diff
-            # A shortfall that exactly equals an unearned discount is the
-            # classic "took the discount late" case. Name it, it chases better.
-            unearned = money(inv.amount * inv.discount_pct / 100) if inv.discount_pct else None
-            if unearned and short == unearned and not discount:
-                reason_code = "early_payment_discount"
-                why = f"Short by {short}: discount taken outside terms"
-            else:
-                why = f"Short by {short}" + (
-                    f" ({reason_code})" if reason_code else ", no reason given")
-            candidate = result(
-                inv_id, "short_paid", 0.92 if reason_code else 0.85, why,
-                "Keep balance open, draft chase" if reason_code else
-                "Keep balance open, ask for deduction reason before chasing",
-                draft=(f"Hi {inv.customer}, thanks for payment towards {inv.id}. "
-                       f"We received {paid} against {expected}, leaving {short} outstanding. "
-                       + ("Could you confirm the deduction reason?" if not reason_code else
-                          "Could you share the detail behind the deduction "
-                          "so we can close this out?")),
-                paid=str(paid), currency=paid_currency, balance_after=str(short),
-                deduction_reason=reason_code, audit=audit)
-        else:
-            candidate = result(inv_id, "overpaid", 0.9,
-                               f"Over by {diff}",
-                               "Hold excess as unallocated credit, human review before refund",
-                               paid=str(paid), currency=paid_currency,
-                               balance_after=str(-diff), audit=audit)
-
-        # Fingerprint only payments that will actually be applied. Checking
-        # or recording earlier would let a disputed, short or mismatched
-        # remittance block the clean payment that follows it.
-        if candidate.auto_apply and seen is not None:
-            candidate.audit.append(f"fingerprint {fingerprint}")
-            seen.add(fingerprint)
-        results.append(candidate)
+        results.append(classify_payment(
+            by_id.get(inv_id), inv_id, paid, paid_currency,
+            disputed=dispute_mentioned(keyword_text),
+            deduction=deduction_reason(keyword_text),
+            audit=_audit_entry(segment), paid_on=paid_on, policy=policy, seen=seen))
     return results
 
 
@@ -409,20 +443,40 @@ class Ledger:
         self.policy = policy or Policy()
         self.log: list[dict[str, object]] = []
 
-    def apply(self, email: str, paid_on: date | None = None) -> list[Result]:
+    def _current_invoices(self) -> list[Invoice]:
         # Triage against current balances, not original amounts, so a
         # payment is judged against what is actually left. The original
         # amount and currency ride along: discount entitlement and the
         # currency check must not drift as the balance moves.
-        current = [
+        return [
             Invoice(i.id, i.customer, i.amount, i.due, i.po,
                     i.discount_pct, i.discount_days, i.issued,
                     currency=i.currency,
                     balance=self.balances[i.id.upper()])
             for i in self.invoices.values()
         ]
-        results = triage(current, email, paid_on=paid_on,
+
+    def apply(self, email: str, paid_on: date | None = None) -> list[Result]:
+        results = triage(self._current_invoices(), email, paid_on=paid_on,
                          policy=self.policy, seen=self.seen)
+        return self._record(results)
+
+    def apply_extraction(self, payload: object, source_text: str,
+                         paid_on: date | None = None) -> list[Result]:
+        """Apply a model extraction, validated before anything is recorded.
+
+        Validation is atomic: one bad payment in the payload sends the
+        whole remittance to a human and applies none of it. Applying the
+        good half of a half-understood remittance is how balances drift.
+        """
+        from extraction import triage_extraction
+
+        results = triage_extraction(self._current_invoices(), payload, source_text,
+                                    paid_on=paid_on, policy=self.policy,
+                                    seen=self.seen)
+        return self._record(results)
+
+    def _record(self, results: list[Result]) -> list[Result]:
         for r in results:
             entry: dict[str, object] = {"invoice": r.invoice_id, "status": r.status,
                                         "paid": r.paid, "reason": r.reason}
